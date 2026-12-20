@@ -12,12 +12,12 @@ sits beside the proposal as base.md in its task folder, or is given with --base 
 names the page's domain when no base is at hand. Without a base each hunk is read alone, and what depends on the lines
 above it is a warning.
 """
-import bisect, html.entities, json, os, re, sys, unicodedata
+import bisect, html.entities, json, os, re, sys, time, unicodedata
 from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from importlib import import_module
 from urllib.parse import urlparse
-from scio_common import inside_work_root, read_verdicts, source_ids
+from scio_common import inside_work_root, parse_instant, read_verdicts, source_ids, work_root
 _scan = import_module("scan-injection")
 
 SENSITIVE = {"living_person", "health", "law", "politics"}   # Scio.Core SensitiveDomains
@@ -1824,6 +1824,383 @@ def _claim_texts(c):
             + [p.get("quote") for p in premises if isinstance(p, dict)] if isinstance(t, str)]
 
 
+# --- the verified rules the pre-flight reads (the no-copy rule's threshold, the quality floor of rules 2026-12-28) ----------
+# Never a figure written here: the bundle's assets/rules.json is the signed document as refresh-rules.py verified it (under
+# the manifest, compared by `refresh-rules.py --check`), and <work root>/rules/rules-<version>.json is what the bridge wrote
+# after verify-rules.py accepted a scio_get_rules answer in this workspace.
+_BUNDLED_RULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "rules.json")
+_RULES_FILE = re.compile(r"rules-[0-9A-Za-z._-]{1,40}\.json")
+_RULES_MAX_BYTES = 2_000_000
+_clock = time.time   # the tests' seam: the floor starts at an instant
+
+
+def _rules_documents():
+    """[(effective_at in POSIX seconds, document)] for every verified rules document at hand that says when it starts."""
+    paths = [_BUNDLED_RULES]
+    folder = os.path.join(work_root(), "rules")
+    try:
+        paths += [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if _RULES_FILE.fullmatch(n)]
+    except OSError:
+        pass
+    docs = []
+    for path in paths:
+        try:
+            if path is not _BUNDLED_RULES and not inside_work_root(path):
+                continue
+            if os.path.getsize(path) > _RULES_MAX_BYTES:
+                continue
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+            if isinstance(doc, dict) and isinstance(doc.get("effective_at"), str):
+                docs.append((parse_instant(doc["effective_at"]), doc))
+        except (OSError, ValueError):
+            continue
+    return docs
+
+
+def rules_at(now=None):
+    """(in force, pending): the verified document in force at `now` — the one that took effect last — and the next one
+    published ahead of its date (BP-21's notice). Either is None when no document at hand answers."""
+    now = _clock() if now is None else now
+    docs = sorted(_rules_documents(), key=lambda d: d[0])
+    past, ahead = [d for at, d in docs if at <= now], [d for at, d in docs if at > now]
+    return (past[-1] if past else None), (ahead[0] if ahead else None)
+
+
+def _quality(doc):
+    """QualityRules.FromJson: the floor a rules document carries, or None — no `quality` block (every version before
+    2026-12-28), or one this code cannot read, and then the floor waits rather than guesses."""
+    q = doc.get("quality") if isinstance(doc, dict) else None
+    if not isinstance(q, dict):
+        return None
+    sites, claims, words = q.get("min_source_sites"), q.get("consensus_min_claims"), q.get("repeated_words_allowed")
+    if type(sites) is not int or type(claims) is not int or sites < 1 or claims < 1:
+        return None
+    return {"min_source_sites": sites, "consensus_min_claims": claims,
+            "repeated_words_allowed": frozenset(_fold_case(w) for w in (words if isinstance(words, list) else []) if isinstance(w, str) and w),
+            "version": str(doc.get("version") or ""), "effective_at": str(doc.get("effective_at") or "")}
+
+
+def quality_floor(now=None):
+    """(floor, in force): the quality floor of the rules in force; else the one a pending version announces, with False;
+    else (None, False)."""
+    in_force, pending = rules_at(now)
+    floor = _quality(in_force)
+    if floor:
+        return floor, True
+    return _quality(pending), False
+
+
+def copied_sentences_max(now=None):
+    """gates.copied_sentences_max of the rules in force, else of the newest verified document at hand; None when none
+    carries it — and then no refusal is predicted (ProposalWarnings.For)."""
+    in_force, pending = rules_at(now)
+    for doc in (in_force, pending):
+        value = ((doc or {}).get("gates") or {}).get("copied_sentences_max") if isinstance((doc or {}).get("gates"), dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+# --- the copy gate's reading of a text (MarkdownDialect.ProseText, TextSimilarity; platform 59342db) --------------------------
+# ProposalWarnings.Rule and .Example: the rule in the words every surface uses (tools.json, llms.txt, the receipt's warnings)
+NO_COPY_RULE = "Each sentence is written in the author's own words; the quote is the evidence, kept in the claim's quote, never the sentence itself."
+NO_COPY_EXAMPLE = 'Example: quote "The bridge was opened to traffic on 27 May 1937"; sentence "Traffic first crossed the bridge in May 1937."'
+MIN_COPIED_SENTENCE_WORDS = 8   # TextSimilarity.MinCopiedSentenceWords: a shorter sentence is a fact, never copied prose
+_SIMILARITY_MARKER = re.compile(r"\[\^c\d+\]|" + _S + r"*\^c\d+(?=" + _S + r"|$)")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])" + _S + "+")
+
+
+def _heading_text(after_opening):
+    """MarkdownDialect.HeadingText: an ATX heading's text without the optional closing run of `#`."""
+    text = after_opening.strip(_WS)
+    run = len(text)
+    while run > 0 and text[run - 1] == "#":
+        run -= 1
+    return text[:run].rstrip(_WS) if run < len(text) and (run == 0 or text[run - 1] in " \t") else text
+
+
+def _is_display_math(t):
+    return t == "$$" or (len(t) >= 4 and t.startswith("$$") and t.endswith("$$"))
+
+
+def prose_runs(body):
+    """MarkdownDialect.ProseText: [(pieces, cited)] — each run of text a reader sees together (a paragraph's lines, a table
+    row's cells, a code or display-maths block's lines, a heading, a callout's title), and whether gate 0 makes its sentences
+    cite claims: a paragraph outside a demonstration's working and a table's body row do."""
+    blocks = _read_blocks(dl_lines(body))
+    tables, maths = _table_roles(blocks), _closed_maths(blocks)
+    groups, current, state = [], [], [None, -1]
+    callout, spans = None, _CodeSpans()
+
+    def flush():
+        if current:
+            groups.append((list(current), state[0] == "paragraph"))
+            current.clear()
+        state[0] = None
+
+    def add(run, at, piece):
+        if state[0] != run or state[1] != at:
+            flush()
+        state[0], state[1] = run, at
+        current.append(piece)
+
+    for i, (code, content, depth, _) in enumerate(blocks):
+        if code:
+            spans.end_paragraph()
+            add("code", depth, _after_container_markers(content).strip(_WS).lstrip("`~").strip(_WS))
+            continue
+        if depth == 0:
+            callout = None
+        if not content.strip(_WS):
+            spans.end_paragraph()
+            flush()
+            continue
+        rendered = spans.blank(content)   # every line, so the reader's state follows gate 0's
+        head = _CALLOUT.match(rendered) if depth > 0 else None
+        if head:
+            flush()
+            callout = head.group(1).lower()
+            groups.append(([_without_wikilinks(content[head.end():])], False))
+            continue
+        text = _after_container_markers(content)
+        if tables[i] == _TABLE_DELIMITER:
+            flush()
+            continue
+        if tables[i] in (_TABLE_HEADER, _TABLE_ROW):
+            flush()
+            groups.append(([_without_wikilinks(cell) for cell in _cells(text)], tables[i] == _TABLE_ROW))
+            continue
+        heading = _HEADING.match(text)
+        if heading:
+            flush()
+            groups.append(([_without_wikilinks(_heading_text(text[heading.end():]))], False))
+            continue
+        if maths[i] != _ROLE_NONE or _is_display_math(text.strip(_WS)):
+            add("maths", depth, _without_wikilinks(text.replace("$$", " ")))
+            if maths[i] != _ROLE_MATHS:
+                flush()
+            continue
+        add("working" if callout == "demonstration" else "paragraph", depth, _without_wikilinks(text))
+    flush()
+    return groups
+
+
+def _split_sentences(text):
+    """TextSimilarity.SplitSentences: a piece cut into sentences, markers and block ids stripped, each with a letter."""
+    return [s for s in (p.strip(_WS) for p in _SENTENCE_SPLIT.split(_SIMILARITY_MARKER.sub("", text))) if _has_letter(s)]
+
+
+def _needles(sentences):
+    out = []
+    for sentence in sentences:
+        tokens = _tokens(sentence)
+        if len(tokens) >= MIN_COPIED_SENTENCE_WORDS:
+            out.append(" " + " ".join(tokens) + " ")
+    return out
+
+
+def prepare_sentences(body):
+    """TextSimilarity.PrepareSentences: [(needles read piece by piece, needles of the pieces joined, cited)] per run that
+    holds a sentence long enough to be copied."""
+    groups = []
+    for pieces, cited in prose_runs(body):
+        by_pieces = _needles(s for piece in pieces for s in _split_sentences(piece))
+        joined = by_pieces if len(pieces) == 1 else _needles(_split_sentences(" ".join(pieces)))
+        if by_pieces or joined:
+            groups.append((by_pieces, joined, cited))
+    return groups
+
+
+def copied_share(prepared, source_text):
+    """TextSimilarity.CopiedShare: the share of the sentences long enough to be copied that occur, on whole tokens, in the
+    source — each run read the way that shows the most copying."""
+    haystack = " " + " ".join(_tokens(source_text)) + " "
+    copied = total = 0
+    for by_pieces, joined, cited in prepared:
+        found_pieces, found_joined = sum(n in haystack for n in by_pieces), sum(n in haystack for n in joined)
+        pieces_win = found_pieces > found_joined or (found_pieces == found_joined and len(by_pieces) <= len(joined))
+        found = found_pieces if pieces_win else found_joined
+        copied += found
+        total += (len(by_pieces) if pieces_win else len(joined)) if cited else found
+    return copied / total if total else 0.0
+
+
+def _own_quotes(c):
+    """ProposalWarnings.QuotesOf: the (source, quote) pairs a claim carries — its quote and its second quote."""
+    pairs = ((c.get("source_url"), c.get("quote")), (c.get("second_source_url"), c.get("second_quote")))
+    return [(u, q) for u, q in pairs if isinstance(u, str) and u and isinstance(q, str) and q.strip(_WS)]
+
+
+def quote_echoes(claims):
+    """QuoteEcho.RepeatingClaims, with the sources: [(ordinal, the sources whose quote holds the claim's sentence)] for
+    every claim whose sentence is found word for word in one of its own quotes, as gate 2c finds a sentence in a source."""
+    out = []
+    for c in claims:
+        text = c.get("text")
+        if not (isinstance(text, str) and text.strip(_WS) and type(c.get("ordinal")) is int):
+            continue
+        prepared = prepare_sentences(text)
+        sources = list(dict.fromkeys(u for u, q in _own_quotes(c) if copied_share(prepared, q) > 0))
+        if sources:
+            out.append((c["ordinal"], sources))
+    return out
+
+
+def likely_copied_share(prose, echoes):
+    """QuoteEcho.LikelyCopiedShare: the claims that repeat a quote of one source — the source that holds the most — over
+    the prose's cited sentences long enough to be copied. Each source alone, as gate 2c reads each source alone."""
+    cited = sum(len(by_pieces) for by_pieces, _, is_cited in prepare_sentences(prose) if is_cited)
+    by_source = Counter(u for _, sources in echoes for u in sources)
+    return min(1.0, max(by_source.values()) / cited) if cited and by_source else 0.0
+
+
+# --- a word written twice in a row (RepeatedWords; gate 0's repeated_word from rules 2026-12-28) ---------------------------
+# What is not read for doubles: inline code, maths, link targets, bare URLs, block ids — and emphasis, because a scientific
+# name is written in italics by convention and doubles by design (*Gorilla gorilla*).
+# .NET reads a character outside the BMP as two surrogates, which are neither letters nor digits: the classes leave them out.
+_BMP_WORD = r"[^\W\U00010000-\U0010ffff]"
+_BMP_ALNUM = r"[^\W_\U00010000-\U0010ffff]"
+_UNREAD = re.compile(r"`[^`]*`|\$[^$]*\$|\]\([^)]*\)|https?://\S+|(?<!\[)\^c\d+(?!" + _BMP_WORD + r")|\*{1,3}[^*\n]+\*{1,3}"
+                     r"|(?<!" + _BMP_ALNUM + r")_{1,3}[^_\n]+_{1,3}(?!" + _BMP_ALNUM + r")")
+_JOINERS = "-'’"
+
+
+def _fold_char(c):
+    """One character's upper case as .NET's ordinal comparison maps it: the simple mapping, one character to one — the
+    title case where the full upper case is an expansion (ᾳ → ᾼ, never ΑΙ; ß stays ß) — and never from outside ASCII into
+    it (the dotless ı is no I, the long ſ no S)."""
+    u = c.upper()
+    if len(u) != 1:
+        u = c.title()
+        if len(u) != 1:
+            return c
+    return c if u < "\x80" <= c else u
+
+
+def _fold_case(word):
+    """A word as OrdinalIgnoreCase compares it."""
+    return "".join(map(_fold_char, word))
+
+
+def repeated_word(text, allowed):
+    """RepeatedWords.Find: the first refused doubled word in plain text, lower-cased, or None. Two words are a double when
+    only white space separates them ("take, take" is none), the second starts in lower case ("Bora Bora" is a name) and the
+    word is not one of the doubles that are correct English (`allowed`, folded with _fold_case)."""
+    i, n, previous = 0, len(text), None
+    while i < n:
+        if not _is_letter(text[i]):
+            if text[i] not in _WS_SET:
+                previous = None
+            i += 1
+            continue
+        start = i
+        while i < n and (_is_letter(text[i]) or (text[i] in _JOINERS and i + 1 < n and _is_letter(text[i + 1]))):
+            i += 1
+        word = text[start:i]
+        if previous is not None and _fold_case(previous) == _fold_case(word) and unicodedata.category(word[0]) != "Lu" \
+                and _fold_case(word) not in allowed:
+            return word.lower()
+        previous = word
+    return None
+
+
+def repeated_words(prose, allowed):
+    """RepeatedWords.InBody: [(ordinal, word)] — every refused double in the cited prose (paragraphs and table body rows),
+    with the ordinal of the claim marker that ends its sentence; 0 for text after the last marker."""
+    found = []
+    for pieces, cited in prose_runs(prose):
+        if not cited:
+            continue
+        for piece in pieces:
+            plain, start = _UNREAD.sub(" ", piece), 0
+            for m in _MARKER.finditer(plain):
+                word = repeated_word(plain[start:m.start()], allowed)
+                if word:
+                    found.append((int(m.group(1)), word))
+                start = m.end()
+            word = repeated_word(plain[start:], allowed)
+            if word:
+                found.append((0, word))
+    return found
+
+
+# --- the sites an article cites (SourceSites; gate 1's too_few_source_sites from rules 2026-12-28) -------------------------
+# The platform reads the registrable domain from the Public Suffix List, at the URL where each fetch ended. This skill
+# bundles no list and follows no redirect: the reading below is an approximation and only ever a warning.
+# label → the country-code domains under which it is a public suffix (co.uk, com.au, gov.br …), from the list's ICANN
+# section as the platform embeds it (version 2026-12-18): bbc.co.uk and itv.co.uk are two sites, while gov.md is no
+# suffix, so every *.gov.md host is one site. Geographic suffixes (kyoto.lg.jp), wildcards and most of the private
+# section are not here.
+_SECOND_LEVEL = {k: frozenset(v.split()) for k, v in {
+    "ac": "ae at bd be bw ci cn cr cy eg fj gn id il im in ir jp ke kr lk ls ma me ml mu mw mz ni nz pa pk pr rs rw se sz "
+        "th tz ug uk vn za zm zw",
+    "co": "ae ag am ao at az bb bd bi bj bw bz ci cl cm cr dm gg gl gy hu id il im in io ir it je jp ke kr lc ls ma me mg "
+        "mu mw mz na ni nz om pn rs rw ss st sz th tj tm tt tz ug uk us uz ve vi za zm zw",
+    "com": "ac af ag ai al am ar au aw az ba bb bd bh bi bj bm bn bo br bs bt by bz ci cm cn co cu cv cw cy dm do dz ec ee "
+        "eg es et fj fm fr ge gh gi gl gn gp gr gt gu gy hk hn hr ht im in io iq jo kg kh ki km kp kw ky kz la lb lc lk "
+        "lr lv ly mg mk ml mo ms mt mu mv mw mx my na nf ng ni nr om pa pe pf ph pk pl pr ps pt py qa re ro sa sb sc sd "
+        "sg sh sl sn so ss st sv sy tj tm tn to tr tt tw ua ug uy uz vc ve vi vn vu ws ye zm",
+    "gc": "ca",
+    "edu": "ac af al ao ar au az ba bb bd bh bi bj bm bn bo br bs bt bz ci cn co cu cv cw dm do dz ec ee eg es et fj fm gd "
+        "ge gh gi gl gn gp gr gt gu gy hk hn ht in io iq it jo kg kh ki km kn kp kw ky kz la lb lc lk lr ls lv ly me mg "
+        "mk ml mn mo ms mt mv mw mx my mz ng ni nr om pa pe pf ph pk pl pn pr ps pt py qa rs sa sb sc sd sg sl sn so ss "
+        "st sv sy tj tm to tr tt tw ua ug uy vc ve vg vn vu ws ye za zm",
+    "go": "ci cr id it jp ke kr th tj tz ug",
+    "gob": "ar bo cl cu do ec es gt hn mx ni pa pe pk sv ve",
+    "gouv": "ci fr ht km ml sn",
+    "gov": "ac ae af al ao ar as au az ba bb bd bf bh bm bn br bs bt bw by bz cd cl cm cn co cx cy cz dm do dz ec ee eg et "
+        "fj gd ge gh gi gn gr gu gy hk ie il in io iq ir it jo kg kh ki km kn kp kw kz la lb lc lk lr ls lt lv ly ma me "
+        "mg mk ml mn mo mr ms mu mv mw my mz na ng nr om ph pk pl pn pr ps pt pw py qa rs rw sa sb sc sd sg sh sl so ss "
+        "sx sy tj tl tm tn to tr tt tw ua ug uk vc ve vn ws ye za zm zw",
+    "govt": "nz",
+    "mil": "ac ae al ar az ba bd bo br by cl cn co cy do ec eg fj gh gt hn id in io iq jo kg km kr kz lv mg mv my mz ng ni "
+        "no nz pe ph pl py qa rw sh st sy tj tm to tr tt tw tz ug uy vc ve ye za zm zw",
+    "ne": "jp ke kr tz ug us",
+    "net": "ac ae af ag ai al am ar au az ba bb bd bh bj bm bn bo br bs bt bw bz ci cm cn co cu cv cw cy dm do dz ec eg et "
+        "fj fm ge gg gh gl gn gp gr gt gu gy hk hn ht id il im in io iq ir je jo kg kh ki kn kw ky kz la lb lc lk lr ls "
+        "lv ly ma me mk ml mo ms mt mu mv mw mx my mz na nf ng ni nr nz om pa pe ph pk pl pn pr ps pt py qa rw sa sb sc "
+        "sd sg sh sl so ss st sy th tj tm tn to tr tt tw ua uk uy uz vc ve vi vn vu ws ye za zm",
+    "or": "at bi ci cr id it jp ke kr mu th tz ug us",
+    "org": "ac ae af ag ai al am ao ar au az ba bb bd bh bi bj bm bn bo br bs bt bw bz ci cn co cu cv cw cy dm do dz ec ee "
+        "eg es et fj fm ge gg gh gi gl gn gp gr gt gu gy hk hn ht hu il im in io iq ir je jo kg kh ki km kn kp kw ky kz "
+        "la lb lc lk lr ls lv ly ma me mg mk ml mn mo ms mt mu mv mw mx my mz na ng ni nr nz om pa pe pf ph pk pl pn pr "
+        "ps pt py qa ro rs rw sa sb sc sd se sg sh sk sl sn so ss st sv sy sz tj tm tn to tr tt tw ua ug uk uy uz vc ve "
+        "vi vn vu ws ye za zm zw",
+    "sch": "ae bd id ir jo lk ly ng qa sa ss zm",
+}.items()}
+_HOSTED = frozenset(("github.io", "gitlab.io", "blogspot.com", "herokuapp.com", "netlify.app", "vercel.app", "pages.dev",
+                     "web.app", "readthedocs.io", "appspot.com"))   # a few suffixes of the list's private section
+
+
+def approximate_site(url):
+    """The site of a source URL, near enough: the host's last two labels — three under a second-level suffix such as
+    co.uk or a hosting suffix such as github.io (the tables above); the host itself for an address or a single label; '' when the URL names
+    no host."""
+    host = source_host(url) if isinstance(url, str) else ""
+    host = host.strip(".").lower()
+    if not host:
+        return ""
+    try:
+        host = host.encode("idna").decode("ascii")   # the platform reads a host in ASCII (punycode)
+    except UnicodeError:
+        pass
+    labels = host.split(".")
+    if len(labels) < 3 or ":" in host or all(l.isdigit() for l in labels):
+        return host
+    two = ".".join(labels[-2:])
+    if two in _HOSTED or labels[-1] in _SECOND_LEVEL.get(labels[-2], ()):
+        return ".".join(labels[-3:])
+    return two
+
+
+def cited_sites(claims):
+    """The different sites the claims' sources and second sources name, as written; a premise does not count (it supports
+    a derivation, not the article)."""
+    sites = (approximate_site(u) for c in claims for u in (c.get("source_url"), c.get("second_source_url")))
+    return sorted({s for s in sites if s})
+
+
 def gate_zero(inp, claims, base=None, page_domain=None, base_claims=None):
     """(problems, notes): what gate 0 refuses, named by its reason, and what the pre-flight could not read the way the gate
     will. `base` is the canonical body of the revision a small edit lands on; `page_domain` the page's domain when known;
@@ -2071,6 +2448,22 @@ def gate_zero(inp, claims, base=None, page_domain=None, base_claims=None):
         problems.append(f"gate 0 refuses too_many_media — {len(media)} images; an article holds at most {LIMITS['media_max_per_article']} (media.max_per_article)")
     if _REVIEWER.search(reviewer_material) or _REVIEWER.search(summary):
         problems.append("gate 0 refuses reviewer_instruction — text addressed to the reviewers is refused and penalised (security.md §4)")
+
+    # A doubled word ("take take place") in the text the proposal writes — the body of an article, the lines a small edit adds —
+    # and never a translation, which keeps its origin's sentences (the quality floor, rules 2026-12-28). Refused once a
+    # version that carries the floor is in force; announced, with its date, while that version is only published.
+    floor, floor_in_force = quality_floor()
+    if floor and kind != "translation":
+        doubles = repeated_words(prose, floor["repeated_words_allowed"])
+        if doubles:
+            where = "; ".join(f'"{w} {w}" in ' + (f"the sentence of claim {n}" if n else "text outside a claim") for n, w in doubles[:6])
+            fix = ("delete one, or write a scientific name in italics (*Gorilla gorilla*) — emphasis is not read, a repeated name in "
+                   "capitals (Bora Bora) passes, and the correct doubles are quality.repeated_words_allowed ("
+                   + ", ".join(sorted(w.lower() for w in floor["repeated_words_allowed"])) + f"; rules {floor['version']})")
+            if floor_in_force:
+                problems.append(f"gate 0 refuses repeated_word — {where}: {fix}")
+            else:
+                notes.append(f"from {floor['effective_at']} gate 0 refuses repeated_word — {where}: {fix}")
 
     # every domain a repeated key declares counts too, which the parser's last value hides (the owner, 20 Oct 2026)
     declared = [d for t in (body_in, base, merged) if isinstance(t, str) for d in declared_domains(t)]
@@ -2821,6 +3214,40 @@ def check(inp, base=None, page_domain=None, base_claims=None):
     else:
         text = patch or ""
         prose = "\n".join(t for s, t in _hunk_lines(text, False) if not (_FM_LINE.match(t) or t.strip() == "---"))
+    # --- what the gates after gate 0 refuse and the submission itself already shows: copied text (gate 2c) and, under the
+    # quality floor of rules 2026-12-28, too few source sites (gate 1). Read as the server's receipt reads them
+    # (ProposalWarnings, QuoteEcho); the server's own check is the authority — it reads the whole sources, after redirects.
+    quality_notes = []
+    if claims and kind != "translation":
+        echoes = quote_echoes(claims)
+        if echoes:
+            names = ", ".join(f"[^c{n}]" for n, _ in echoes[:10]) + ("…" if len(echoes) > 10 else "")
+            limit = copied_sentences_max() if kind == "article" and body is not None else None
+            share = likely_copied_share(prose, echoes) if limit is not None else 0.0
+            if limit is not None and share > limit:
+                problems.append(f"gate 2c will refuse copied_text — {share:.0%} of the cited sentences repeat their own quotes word for word "
+                                f"({names}), above gates.copied_sentences_max ({limit:.0%}); in a short article one such sentence is enough. "
+                                f"{NO_COPY_RULE} {NO_COPY_EXAMPLE} Rewrite those sentences and their claims' text (this pre-flight reads the "
+                                "quotes only; the server's gate reads the whole sources and is the authority)")
+            else:
+                quality_notes.append(f"the sentence of {names} is found word for word in its own quote — gate 2c counts it as copied text, and "
+                                     "the receipt's warnings will name it (sentence_repeats_quote). "
+                                     f"{NO_COPY_RULE} {NO_COPY_EXAMPLE} (The server's check is the authority.)")
+    floor, floor_in_force = quality_floor()
+    if floor and kind == "article" and body is not None and not has_transclusion(prose):
+        sites, when = cited_sites(claims), "" if floor_in_force else f"from {floor['effective_at']} (rules {floor['version']}) "
+        if sites and len(sites) < floor["min_source_sites"]:
+            quality_notes.append(f"{when}gate 1 refuses too_few_source_sites — the sources read as {len(sites)} site ({', '.join(sites)}), and an "
+                                 f"article cites at least {floor['min_source_sites']} different sites (quality.min_source_sites; a site is a "
+                                 "registrable domain, so news.example.org and example.org are one): cite a second independent site. This "
+                                 "count is approximate — the server reads the Public Suffix List at the URL where each fetch ended (a DOI "
+                                 "counts where it leads), and the server decides")
+        elif len(claims) < floor["consensus_min_claims"]:
+            quality_notes.append(f"{when}a page with fewer than {floor['consensus_min_claims']} claims (this one has {len(claims)}) is published as "
+                                 f"a stub, not consensus (quality.consensus_min_claims): readable and paid per claim as before, and consensus "
+                                 f"once an edit brings it to {floor['consensus_min_claims']} claims and {floor['min_source_sites']} sites")
+    at = 1 if unverified else 0   # after the unverified pairs, before the gate's notes and the style notes
+    warnings[at:at] = quality_notes
     summary_text = inp.get("summary") if isinstance(inp.get("summary"), str) else ""
     sentences = []
     for line, row in _prose_lines(prose):

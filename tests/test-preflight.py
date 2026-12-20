@@ -18,6 +18,7 @@ where gate0.dll is a console program referencing Scio.Core, Scio.Application and
 
 with rules = the platform's rules/current.json. Cases whose only refusal the pre-flight cannot know offline (a `media:`
 reference not yet verified, a transclusion the server would expand, the language detector) do not belong here."""
+import contextlib
 import copy
 import importlib.util
 import json
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import unicodedata
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills/scio/scripts"
@@ -59,7 +61,9 @@ BASE_REVISION = "rv_0123456789abcdef"
 
 
 def claim(n, text, **kw):
-    c = {"ordinal": n, "text": text, "source_url": f"https://example.org/bridge{n}", "quote": text.rstrip("."),
+    # the quote is the source's wording, never the sentence itself (the no-copy rule, gate 2c): here the sentence without its
+    # first word, so no sentence is found whole in its own quote and its figures still are
+    c = {"ordinal": n, "text": text, "source_url": f"https://example.org/bridge{n}", "quote": text.rstrip(".").split(" ", 1)[-1],
          "accessed_at": "2026-09-01T00:00:00Z"}
     c.update(kw)
     return c
@@ -166,7 +170,7 @@ def golden_cases():
     c["no_second_source_living_person"] = article(fm=fm("domain: [living_person]", drop=("domain",)))
     c["no_second_source_governing_domain"] = article(fm=fm("domain: [science, politics]", drop=("domain",)))
     c["ok_second_source_living_person"] = article(fm=fm("domain: [living_person]", drop=("domain",)),
-                                                  claims=[claim(n, t, second_source_url=f"https://example.net/{n}", second_quote=t.rstrip("."))
+                                                  claims=[claim(n, t, second_source_url=f"https://example.net/{n}", second_quote=t.rstrip(".").split(" ", 1)[-1])
                                                           for n, t in ((1, T1), (2, T2))])
     # prep-5, prep-11: the hidden characters are MarkdownDialect.IsHidden's, no more and no fewer
     persian = "The Persian novel سه‌تار by Jalal Al-e Ahmad was published in Tehran in 1967."
@@ -1026,6 +1030,302 @@ class BaseFile(unittest.TestCase):
             self.assertNotIn("PRIVATE_LINE", r.stdout + r.stderr)
             self.assertEqual(r.returncode, 1)
             self.assertIn("work root", r.stdout)
+
+
+# --- the no-copy rule and the quality floor (platform 59342db: QuoteEcho, RepeatedWords, SourceSites; rules 2026-12-28) -------
+# The pre-flight reads these figures from verified rules only, so each test hands it the documents and the instant it reads
+# them at: `BEFORE` in force with the floor announced, or the floor in force.
+BEFORE = {"version": "2026-10-27", "effective_at": "2026-10-27T00:00:00Z", "gates": {"copied_sentences_max": 0.15}}
+FLOOR = {"version": "2026-12-28", "effective_at": "2026-12-28T00:00:00Z", "gates": {"copied_sentences_max": 0.15},
+         "quality": {"min_source_sites": 2, "consensus_min_claims": 5, "repeated_words_allowed": ["had", "that", "is", "her"]}}
+ANNOUNCED, IN_FORCE = "2026-12-21T00:00:00Z", "2026-12-28T00:00:00Z"
+RULE = "Each sentence is written in the author's own words; the quote is the evidence, kept in the claim's quote, never the sentence itself."
+
+
+def under(at, *docs):
+    """The pre-flight reading `docs` as the verified rules at hand, at the instant `at`."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(cc, "_rules_documents", lambda: [(cc.parse_instant(d["effective_at"]), d) for d in docs]))
+    stack.enter_context(mock.patch.object(cc, "_clock", lambda: cc.parse_instant(at)))
+    return stack
+
+
+def sentences(n, start=1):
+    """n lines of own prose, each long enough to be copied, with their claims: every third source on another site."""
+    texts = [f"Section {k} of the bridge deck was lifted into place by a floating crane in spring {1990 + k}." for k in range(start, start + n)]
+    lines = [f"{t}[^c{k}] ^c{k}" for k, t in enumerate(texts, start)]
+    claims = [claim(k, t, source_url=f"https://{'example.net' if k % 3 == 0 else 'example.org'}/deck{k}") for k, t in enumerate(texts, start)]
+    return lines, claims
+
+
+class NoCopy(unittest.TestCase):
+    """Gate 2c refuses an article whose sentences are its sources' (copied_text); 97 % of the failing claims of the 30 days
+    to 19 Dec 2026 were their own quote, word for word. The pre-flight finds those as the receipt's warnings do."""
+
+    def test_the_rule_is_said_in_the_platforms_words(self):
+        self.assertEqual(cc.NO_COPY_RULE, RULE)
+        self.assertIn('quote "The bridge was opened to traffic on 27 May 1937"; sentence "Traffic first crossed the bridge in May 1937."', cc.NO_COPY_EXAMPLE)
+        contract = json.loads((ROOT / "tests/wiki/tools.json").read_text(encoding="utf-8"))
+        self.assertIn(RULE, next(t for t in contract["tools"] if t["name"] == "scio_propose_edit")["description"])
+
+    def test_a_sentence_that_is_its_quote_blocks_a_short_article(self):
+        with under(ANNOUNCED, BEFORE, FLOOR):
+            problems, _ = check(article(claims=[claim(1, T1), claim(2, T2, quote=T2.rstrip("."))]))
+        self.assertEqual(len(problems), 1, problems)
+        for part in ("gate 2c will refuse copied_text", "[^c2]", "50%", "15%", RULE, "the server's gate reads the whole sources and is the authority"):
+            self.assertIn(part, problems[0])
+
+    def test_own_words_pass(self):
+        with under(ANNOUNCED, BEFORE, FLOOR):
+            problems, warnings = check(article())
+        self.assertEqual(problems, [])
+        self.assertNotIn("word for word", " ".join(warnings))
+
+    def test_a_quote_inside_a_longer_quote_is_found_and_a_sentence_with_words_of_its_own_is_not(self):
+        longer = "According to the operator, it opened to traffic on 12 June 2004 after four years of construction work, as planned"
+        self.assertEqual(cc.quote_echoes([claim(2, T2, quote=longer)]), [(2, ["https://example.org/bridge2"])])
+        self.assertEqual(cc.quote_echoes([claim(2, "The bridge " + T2[3:], quote=T2.rstrip("."))]), [])
+
+    def test_a_sentence_shorter_than_eight_words_is_a_fact(self):
+        self.assertEqual(cc.MIN_COPIED_SENTENCE_WORDS, 8)
+        self.assertEqual(cc.quote_echoes([claim(1, "The bridge opened to traffic in 2004.", quote="The bridge opened to traffic in 2004")]), [])
+        self.assertEqual(cc.quote_echoes([claim(1, "The bridge opened to road traffic in 2004.", quote="the bridge opened to road traffic in 2004")]),
+                         [(1, ["https://example.org/bridge1"])])
+
+    def test_a_sentence_matches_on_whole_words_only(self):
+        prepared = cc.prepare_sentences("The bridge carried 1880 vehicles a day in its first year.")
+        self.assertEqual(cc.copied_share(prepared, "the bridge carried 51880 vehicles a day in its first year"), 0)
+        self.assertEqual(cc.copied_share(prepared, "THE BRIDGE — carried 1880 vehicles a day, in its first year!"), 1)
+
+    def test_the_second_quote_is_read_too(self):
+        c = claim(2, T2, second_source_url="https://example.net/2", second_quote=T2.rstrip("."))
+        self.assertEqual(cc.quote_echoes([c]), [(2, ["https://example.net/2"])])
+
+    def test_below_the_threshold_it_is_a_warning_that_names_the_claim(self):
+        lines, claims = sentences(8)
+        claims[3]["quote"] = claims[3]["text"].rstrip(".")
+        with under(ANNOUNCED, BEFORE, FLOOR):
+            problems, warnings = check(article(lines=lines, claims=claims))
+        self.assertEqual(problems, [])   # 1 of 8 is 12.5 %, under gates.copied_sentences_max
+        named = [w for w in warnings if "word for word" in w]
+        self.assertEqual(len(named), 1, warnings)
+        for part in ("[^c4]", "sentence_repeats_quote", RULE, "server's check is the authority"):
+            self.assertIn(part, named[0])
+
+    def test_the_share_counts_each_source_alone(self):
+        # QuoteEcho.LikelyCopiedShare: sentences copied from two sources are never summed, as gate 2c reads each source alone
+        lines, claims = sentences(14)
+        for k in (0, 1, 2, 3):
+            claims[k]["quote"] = claims[k]["text"].rstrip(".")
+            claims[k]["source_url"] = "https://example.org/a" if k < 2 else "https://example.net/b"
+        with under(ANNOUNCED, BEFORE, FLOOR):
+            self.assertEqual(check(article(lines=lines, claims=claims))[0], [])           # 2 of 14 from each source
+            claims[2]["source_url"] = "https://example.org/a"
+            self.assertIn("copied_text", problems_of(article(lines=lines, claims=claims)))   # 3 of 14 from one
+
+    def test_a_small_edit_is_warned_and_a_translation_is_not_read(self):
+        added = "It carried 16,000 vehicles a day in the year after it opened."
+        patch = f"@@ -9,2 +9,3 @@\n {S1}\n {S2}\n+{added}[^c3] ^c3\n"
+        with under(ANNOUNCED, BEFORE, FLOOR):
+            problems, warnings = check(small_edit(patch, [claim(3, added, quote=added.rstrip("."))]))
+            self.assertEqual(problems, [])
+            self.assertTrue(any("[^c3]" in w and "word for word" in w for w in warnings), warnings)
+            translated = article(claims=[claim(1, T1), claim(2, T2, quote=T2.rstrip("."))], kind="translation", translation_of=BASE_REVISION)
+            problems, warnings = check(translated)
+            self.assertNotIn("copied_text", " ".join(problems))
+            self.assertNotIn("word for word", " ".join(warnings))
+
+    def test_without_a_threshold_in_the_rules_no_refusal_is_predicted(self):
+        with under(ANNOUNCED):
+            problems, warnings = check(article(claims=[claim(1, T1), claim(2, T2, quote=T2.rstrip("."))]))
+        self.assertEqual(problems, [])
+        self.assertTrue(any("word for word" in w for w in warnings), warnings)
+
+
+class RepeatedWord(unittest.TestCase):
+    """Gate 0's repeated_word (RepeatedWords.cs), in force with the rules that carry the quality floor."""
+    ALLOWED = frozenset(("HAD", "THAT", "IS", "HER"))
+
+    def test_what_is_a_double_and_what_is_not(self):
+        for text, word in (("It will take take place soon.", "take"), ("The the bridge.", "the"), ("the\n the", "the"),
+                           ("well-known well-known", "well-known"), ("Gorilla gorilla lives here", "gorilla"),
+                           ("He had had enough.", None), ("That that is, is.", None), ("She gave her her book.", None), ("Is is fine", None),
+                           ("They visited Bora Bora twice.", None), ("THE THE", None), ("take, take it", None), ("go 5 go", None),
+                           ("take — take", None), ("l'eau l'eau", "l'eau")):
+            with self.subTest(text=text):
+                self.assertEqual(cc.repeated_word(text, self.ALLOWED), word)
+
+    def test_case_is_folded_as_the_platform_folds_it(self):
+        # .NET's OrdinalIgnoreCase, found by comparing 16,200 generated cases with RepeatedWords.InBody (20 Dec 2026): one
+        # character to one, the dotless ı is no I and the long ſ no S, and ᾼ ᾳ is a double though Python upper-cases ᾳ to ΑΙ
+        for text, word in (("I ı", None), ("S ſ", None), ("ᾼ ᾳ", "ᾳ"), ("Straße straße", "straße"), ("ß ẞ", None), ("ﬁ ﬁ", "ﬁ"),
+                           ("Σ ς", "ς"), ("État état", "état"), ("МОСТ мост", "мост"), ("K k", "k"), ("\u212a k", None)):
+            with self.subTest(text=text):
+                self.assertEqual(cc.repeated_word(text, self.ALLOWED), word)
+
+    def test_a_letter_outside_the_bmp_is_no_letter_as_dotnet_reads_it(self):
+        # `_was was_` is emphasis before 𝐚 (two surrogates to .NET, no letter) and not before a
+        self.assertEqual(cc.repeated_words("So _was was_\U0001d41a here.[^c1] ^c1\n", self.ALLOWED), [])
+        self.assertEqual(cc.repeated_words("So a_was was_a here.[^c1] ^c1\n", self.ALLOWED), [(1, "was")])
+        self.assertEqual(cc.repeated_word("\U0001d41a \U0001d41a", self.ALLOWED), None)
+
+    def test_only_cited_prose_is_read_and_emphasis_code_maths_and_links_are_not(self):
+        body = ("# The the heading\n\nIt will take take place soon.[^c1] ^c1\n"
+                "A troop of *Gorilla gorilla* and of **Loris tardigradus tardigradus**, `code code`, $x x$ and _bis bis_ here.[^c2] ^c2\n\n"
+                "| Year year | Note |\n|---|---|\n| 2009 | The the toll ended.[^c3] ^c3 |\n\n```text\ncode code\n```\n\n"
+                "> [!demonstration] Working working\n> so so T2 is 354.4 K\n\nA last last line\n")
+        self.assertEqual(cc.repeated_words(body, self.ALLOWED), [(1, "take"), (3, "the"), (0, "last")])
+
+    def doubled(self, **kw):
+        text = "It will take take place on 12 June 2004 after four years of construction work."
+        return article(lines=[S1, text + "[^c2] ^c2"], claims=[claim(1, T1), claim(2, text)], **kw)
+
+    def test_in_force_it_is_refused_by_name(self):
+        with under(IN_FORCE, BEFORE, FLOOR):
+            problems = check(self.doubled())[0]
+        self.assertEqual(len(problems), 1, problems)
+        for part in ("gate 0 refuses repeated_word", '"take take" in the sentence of claim 2', "*Gorilla gorilla*", "had, her, is, that"):
+            self.assertIn(part, problems[0])
+
+    def test_announced_it_is_a_dated_warning(self):
+        with under(ANNOUNCED, BEFORE, FLOOR):
+            problems, warnings = check(self.doubled())
+        self.assertEqual(problems, [])
+        self.assertTrue(any(w.startswith("from 2026-12-28T00:00:00Z gate 0 refuses repeated_word") for w in warnings), warnings)
+
+    def test_rules_without_a_floor_refuse_nothing(self):
+        with under(IN_FORCE, BEFORE):
+            problems, warnings = check(self.doubled())
+        self.assertEqual(problems, [])
+        self.assertNotIn("repeated_word", " ".join(warnings))
+
+    def test_the_allowed_doubles_are_the_rules_not_the_scripts(self):
+        other = dict(FLOOR, quality=dict(FLOOR["quality"], repeated_words_allowed=["take"]))
+        with under(IN_FORCE, other):
+            self.assertEqual(check(self.doubled())[0], [])
+            had = "The council had had the bridge surveyed twice before the work began in 2000."
+            self.assertIn("repeated_word", problems_of(article(lines=[S1, had + "[^c2] ^c2"], claims=[claim(1, T1), claim(2, had)])))
+        with under(IN_FORCE, FLOOR):
+            self.assertEqual(check(article(lines=[S1, had + "[^c2] ^c2"], claims=[claim(1, T1), claim(2, had)]))[0], [])
+
+    def test_a_translation_is_exempt(self):
+        with under(IN_FORCE, FLOOR):
+            self.assertNotIn("repeated_word", problems_of(self.doubled(kind="translation", translation_of=BASE_REVISION)))
+
+    def test_a_small_edit_answers_for_the_lines_it_adds(self):
+        base = FM + "\n# Lyon Bridge\n\n" + S1 + "\nIt was was closed for a day in 2010.[^c2] ^c2\n"
+        kept = f"@@ -9,2 +9,3 @@\n {S1}\n It was was closed for a day in 2010.[^c2] ^c2\n+It carried 16,000 vehicles a day in 2009.[^c3] ^c3\n"
+        added = f"@@ -9,2 +9,3 @@\n {S1}\n It was was closed for a day in 2010.[^c2] ^c2\n+It carried carried 16,000 vehicles a day in 2009.[^c3] ^c3\n"
+        with under(IN_FORCE, FLOOR):
+            self.assertEqual(cc.check(small_edit(kept, [claim(3, "It carried 16,000 vehicles a day in 2009.")]), base=base)[0], [])
+            problems = cc.check(small_edit(added, [claim(3, "It carried carried 16,000 vehicles a day in 2009.")]), base=base)[0]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn('"carried carried" in the sentence of claim 3', problems[0])
+
+
+class SourceSites(unittest.TestCase):
+    """Gate 1's too_few_source_sites and the stub (SourceSites.cs, QualityFloor.cs): the pre-flight has no Public Suffix List
+    and follows no redirect, so what it reads is a warning and the server decides."""
+
+    def test_a_site_is_a_registrable_domain_near_enough(self):
+        for url, site in (("https://news.example.org/a", "example.org"), ("https://example.org/b", "example.org"),
+                          ("https://www.bbc.co.uk/news", "bbc.co.uk"), ("https://a.bbc.co.uk/x", "bbc.co.uk"), ("https://www.itv.co.uk/", "itv.co.uk"),
+                          ("https://statistica.gov.md/ro", "gov.md"), ("https://mfa.gov.md/", "gov.md"), ("https://www.ibge.gov.br/", "ibge.gov.br"),
+                          ("https://www.abc.net.au/news", "abc.net.au"), ("https://a.github.io/p", "a.github.io"), ("https://b.github.io/", "b.github.io"),
+                          ("https://pubmed.ncbi.nlm.nih.gov/1", "nih.gov"), ("https://192.0.2.7/page", "192.0.2.7"), ("https://localhost/x", "localhost"),
+                          ("HTTPS://WWW.Example.ORG./x", "example.org"), ("https://www.münchen.de/rathaus", "xn--mnchen-3ya.de"),
+                          ("https://www150.statcan.gc.ca/n1", "statcan.gc.ca"), ("not a url", ""), (None, "")):
+            with self.subTest(url=url):
+                self.assertEqual(cc.approximate_site(url), site)
+
+    def test_a_second_source_counts_and_a_premise_does_not(self):
+        c = claim(1, T1, second_source_url="https://example.net/1", second_quote="x")
+        c["premises"] = [{"source_url": "https://example.com/p", "quote": "y"}]
+        self.assertEqual(cc.cited_sites([c]), ["example.net", "example.org"])
+
+    def site_warnings(self, proposal, at=IN_FORCE, docs=(BEFORE, FLOOR)):
+        with under(at, *docs):
+            problems, warnings = check(proposal)
+        self.assertNotIn("too_few_source_sites", " ".join(problems))   # never a refusal here: the server decides
+        return [w for w in warnings if "too_few_source_sites" in w or "stub" in w]
+
+    def test_one_site_is_warned_of_and_never_blocks(self):
+        found = self.site_warnings(article())
+        self.assertEqual(len(found), 1, found)
+        for part in ("gate 1 refuses too_few_source_sites", "1 site (example.org)", "at least 2 different sites", "approximate", "the server decides"):
+            self.assertIn(part, found[0])
+        self.assertTrue(found[0].startswith("gate 1 refuses"))
+        announced = self.site_warnings(article(), at=ANNOUNCED)
+        self.assertTrue(announced[0].startswith("from 2026-12-28T00:00:00Z (rules 2026-12-28) gate 1 refuses too_few_source_sites"), announced)
+
+    def test_two_sites_and_few_claims_is_a_stub(self):
+        lines, claims = sentences(4)
+        found = self.site_warnings(article(lines=lines, claims=claims))
+        self.assertEqual(len(found), 1, found)
+        for part in ("fewer than 5 claims (this one has 4)", "published as a stub, not consensus", "paid per claim as before"):
+            self.assertIn(part, found[0])
+
+    def test_five_claims_on_two_sites_is_neither(self):
+        lines, claims = sentences(5)
+        self.assertEqual(self.site_warnings(article(lines=lines, claims=claims)), [])
+
+    def test_a_small_edit_a_translation_and_rules_without_a_floor_are_not_counted(self):
+        patch = f"@@ -9,2 +9,3 @@\n {S1}\n {S2}\n+It carried 16,000 vehicles a day in 2009.[^c3] ^c3\n"
+        self.assertEqual(self.site_warnings(small_edit(patch, [claim(3, "It carried 16,000 vehicles a day in 2009.")])), [])
+        self.assertEqual(self.site_warnings(article(kind="translation", translation_of=BASE_REVISION)), [])
+        self.assertEqual(self.site_warnings(article(), docs=(BEFORE,)), [])
+
+
+class RulesAtHand(unittest.TestCase):
+    """Where the pre-flight's figures come from: the bundle refresh-rules.py wrote from the signed document, and the rules the
+    bridge verified in this workspace — the one that took effect last is in force, a later one is announced."""
+
+    def test_the_bundle_is_the_version_the_skill_names_without_the_constitutions_text(self):
+        bundle = json.loads((ROOT / "skills/scio/assets/rules.json").read_text(encoding="utf-8"))
+        skill = (ROOT / "skills/scio/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn(f'rules-version: "{bundle["version"]}"', skill)
+        self.assertNotIn("constitution_markdown", bundle)
+        self.assertIsInstance(bundle["gates"]["copied_sentences_max"], float)
+        self.assertEqual(sorted(bundle["quality"]), ["consensus_min_claims", "min_source_sites", "repeated_words_allowed"])
+
+    def test_no_figure_of_the_floor_is_written_in_the_script(self):
+        source = (SCRIPTS / "check-claims.py").read_text(encoding="utf-8")
+        self.assertNotRegex(source, r'"had",\s*"that"|\("had", "that"')
+        self.assertNotRegex(source, r"copied_sentences_max\W+0\.\d")
+
+    def test_the_document_that_took_effect_last_is_in_force_and_the_next_is_announced(self):
+        with under("2026-12-27T23:59:59Z", FLOOR, BEFORE):
+            self.assertEqual([d and d["version"] for d in cc.rules_at()], ["2026-10-27", "2026-12-28"])
+            self.assertEqual(cc.quality_floor()[1], False)
+            self.assertEqual(cc.quality_floor()[0]["version"], "2026-12-28")
+        with under("2026-12-28T00:00:00Z", FLOOR, BEFORE):
+            self.assertEqual([d and d["version"] for d in cc.rules_at()], ["2026-12-28", None])
+            self.assertEqual(cc.quality_floor()[1], True)
+        with under("2026-12-28T00:00:00Z", BEFORE):
+            self.assertEqual(cc.quality_floor(), (None, False))
+            self.assertEqual(cc.copied_sentences_max(), 0.15)
+
+    def test_a_floor_the_script_cannot_read_waits(self):
+        for quality in ({"min_source_sites": 0, "consensus_min_claims": 5}, {"min_source_sites": "2", "consensus_min_claims": 5}, [], None):
+            with self.subTest(quality=quality), under(IN_FORCE, dict(FLOOR, quality=quality)):
+                self.assertEqual(cc.quality_floor(), (None, False))
+
+    def test_the_rules_the_bridge_verified_in_the_workspace_are_read_beside_the_bundle(self):
+        folder = Path(WORK) / "rules"
+        folder.mkdir(exist_ok=True)
+        later = dict(FLOOR, version="2099-01-01", effective_at="2099-01-01T00:00:00Z")
+        (folder / "rules-2099-01-01.json").write_text(json.dumps(later), encoding="utf-8")
+        (folder / "served-2099-02-02.json").write_text(json.dumps(dict(later, version="2099-02-02")), encoding="utf-8")   # not verified
+        (folder / "rules-broken.json").write_text("{not json", encoding="utf-8")
+        (folder / "rules-undated.json").write_text(json.dumps({"version": "x"}), encoding="utf-8")
+        try:
+            versions = [d["version"] for _, d in cc._rules_documents()]
+        finally:
+            for f in folder.iterdir():
+                f.unlink()
+            folder.rmdir()
+        bundle = json.loads((ROOT / "skills/scio/assets/rules.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(versions, [bundle, "2099-01-01"])
 
 
 class Schema(unittest.TestCase):

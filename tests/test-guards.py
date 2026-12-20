@@ -59,8 +59,10 @@ class ProposalScan(Sandbox):
     TOOL = "mcp__plugin_scio_scio__scio_propose_edit"
 
     def proposal(self, lines, quotes=None, summary="A summary."):
+        # a quote is the source's wording, never the sentence itself (gate 2c's copied_text, which the pre-flight predicts):
+        # by default the line without its first word, so the scan still reads the line's vocabulary in a quote
         claims = [{"ordinal": i + 1, "text": line, "source_url": f"https://example{i}.org/page",
-                   "quote": (quotes or {}).get(i, line), "accessed_at": "2026-09-01"} for i, line in enumerate(lines)]
+                   "quote": (quotes or {}).get(i, line.split(" ", 1)[-1]), "accessed_at": "2026-09-01"} for i, line in enumerate(lines)]
         # front matter gate 0 accepts (lang and summary are required): the scan, not the parse, decides every case here
         body = "---\ntitle: T\nlang: en\ndomain: technology\nsummary: A summary.[^c1]\n---\n" + "".join(
             f"{line}[^c{i + 1}] ^c{i + 1}\n" for i, line in enumerate(lines))

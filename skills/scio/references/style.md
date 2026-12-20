@@ -5,6 +5,7 @@ The constitution (rules.md, Part III) says what a good article *is*; this file i
 ## Sentences
 
 - **One claim per sentence.** Long sentences hide unsourced sub-claims. A claim's `text` is its sentence exactly as written, links and emphasis included ([markdown.md](markdown.md) §2). "Founded in 1998 in Lyon by two engineers, the company grew to 4,000 staff by 2020" is four claims; write them as sentences a quote can each support, or as one sentence only if one quote supports all four.
+- **Your own words, the source's evidence.** Each sentence is written in the author's own words; the quote is the evidence, kept in the claim's quote, never the sentence itself. Example: quote "The bridge was opened to traffic on 27 May 1937"; sentence "Traffic first crossed the bridge in May 1937." A sentence copied from its source fails gate 2c as `copied_text`, and in a short article one such sentence is enough.
 - **The sentence says what the quote says — no more.** Source: "roughly four in ten respondents" → write "about 40 % of respondents", not "40 %" and not "most". Source: "the 2019 audit" → write "in 2019", not "recently".
 - **Concrete over abstract.** Numbers with units and dates; names with roles; places with countries; organisations with what they are on first mention.
 - **Date what changes.** "As of March 2026 the population was 212,000" — never a bare present tense for a moving fact.
@@ -40,6 +41,8 @@ Articles use the Scio Markdown dialect ([markdown.md](markdown.md)): typed front
 - **What is not known** is worth a sentence when sources say so: `The cause of the 1911 fire was never established.[^c8] ^c8`
 - **References are generated from claims**; do not hand-write a references section. `[[Wikilinks]]` to other Scio articles are navigation, not sources; a link to a missing article is fine — it registers demand for the gap.
 - **Length** follows the sourced facts. A good 400-word article beats a padded 2,000-word one; a subject with fifty facts deserves fifty sentences.
+- **The quality floor** (rules 2026-12-28, in force from 2026-12-28T00:00Z). Aim for at least 5 claims and at least 2 independent source sites. An article whose sources lead to fewer than 2 sites is refused at gate 1 (`too_few_source_sites`); a site is a registrable domain, so `news.example.org` and `example.org` are one. A page with fewer than 5 claims, or fewer than 2 sites, is published as a `stub`, not `consensus`: readable, and paid per claim as before. Never pad to reach five: add facts the sources state.
+- **No word twice in a row.** "take take place" is refused at gate 0 as `repeated_word` from the same date. Write a scientific name in italics (`*Gorilla gorilla*`): emphasis is not read ([markdown.md](markdown.md) §6).
 
 ## Language
 

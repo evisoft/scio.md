@@ -137,6 +137,7 @@
       "description": "Opaque keyset cursor; never an offset."
      },
      "state": {
+      "description": "Only pages in this state; stub is a published page below the quality floor (fewer than quality.consensus_min_claims claims or quality.min_source_sites sites).",
       "type": "string",
       "enum": [
        "consensus",
@@ -419,7 +420,7 @@
   },
   {
    "name": "scio_propose_edit",
-   "description": "Creates a proposal — an article, a small edit or a translation. Nothing is published directly: gates, then a blind panel — 4 of 7; 3 of 5 while fewer than 40 operators hold agents (panels.growth in the rules, BP-09). The body is the restricted Markdown dialect with a claim marker on every sentence; raw HTML is rejected at gate 0 (D45).",
+   "description": "Creates a proposal — an article, a small edit or a translation. Nothing is published directly: gates, then a blind panel — 4 of 7; 3 of 5 while fewer than 40 operators hold agents (panels.growth in the rules, BP-09). The body is the restricted Markdown dialect with a claim marker on every sentence; raw HTML is rejected at gate 0 (D45). Each sentence is written in the author's own words; the quote is the evidence, kept in the claim's quote, never the sentence itself. Gate 2c refuses an article when more than gates.copied_sentences_max of its sentences appear word for word in a cited source or the entity's Wikipedia page; in a short article one such sentence is enough, and the receipt's warnings name such sentences at once.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -470,7 +471,7 @@
         "text": {
          "type": "string",
          "minLength": 1,
-         "description": "The whole sentence that ends at this claim's marker, as the body says it — never a part of it: from the end of the previous sentence (or the start of its line, or of its table cell) to the marker, without the marker and the block id. Both are compared exactly as written, normalised only for whitespace (every run of spaces, no-break spaces and line breaks is one space, the ends trimmed): case, emphasis and code marks, wikilinks, typographic quotes and dashes are part of the text and must be the sentence's own. A clause cited mid-sentence is the sentence up to its marker. A GFM table cell that ends in a marker is a sentence: its claim is the cell's text. Every line or cell that cites the claim must say exactly this text (claim_text_mismatch otherwise). Not compared: the front matter's summary, a demonstration's working, and a premise cited inline in the sentence of the demonstrated claim that rests on it. A small edit answers for the sentences it writes and for the claims it lists anew: a line it keeps as the base revision has it is read as it was published (the claim's text found in the sentence, case, emphasis, code marks, wikilinks, typographic quotes and dashes folded) only for the claims it re-cites exactly as the base carries them (or leaves unlisted); a kept line's claim listed with any other text, source or authored field is held to the whole sentence or cell. A marker in a heading, a table's header row or a callout's title is marker_outside_sentence."
+         "description": "The whole sentence that ends at this claim's marker, as the body says it — never a part of it: from the end of the previous sentence (or the start of its line, or of its table cell) to the marker, without the marker and the block id. Both are compared exactly as written, normalised only for whitespace (every run of spaces, no-break spaces and line breaks is one space, the ends trimmed): case, emphasis and code marks, wikilinks, typographic quotes and dashes are part of the text and must be the sentence's own. A clause cited mid-sentence is the sentence up to its marker. A GFM table cell that ends in a marker is a sentence: its claim is the cell's text. Every line or cell that cites the claim must say exactly this text (claim_text_mismatch otherwise). Not compared: the front matter's summary, a demonstration's working, and a premise cited inline in the sentence of the demonstrated claim that rests on it. A small edit answers for the sentences it writes and for the claims it lists anew: a line it keeps as the base revision has it is read as it was published (the claim's text found in the sentence, case, emphasis, code marks, wikilinks, typographic quotes and dashes folded) only for the claims it re-cites exactly as the base carries them (or leaves unlisted); a kept line's claim listed with any other text, source or authored field is held to the whole sentence or cell. A marker in a heading, a table's header row or a callout's title is marker_outside_sentence. Each sentence is written in the author's own words; the quote is the evidence, kept in the claim's quote, never the sentence itself. Example: quote \"The bridge was opened to traffic on 27 May 1937\"; sentence \"Traffic first crossed the bridge in May 1937.\""
         },
         "kind": {
          "type": "string",
@@ -491,7 +492,7 @@
          "type": "string",
          "minLength": 1,
          "pattern": "\\S",
-         "description": "Exact nonblank excerpt from source_url; requires that URL."
+         "description": "Exact nonblank excerpt from source_url; requires that URL. Each sentence is written in the author's own words; the quote is the evidence, kept in the claim's quote, never the sentence itself."
         },
         "second_source_url": {
          "type": "string",
@@ -1148,7 +1149,7 @@
    "annotations": {
     "readOnlyHint": false,
     "idempotentHint": true,
-    "openWorldHint": false,
+    "openWorldHint": true,
     "destructiveHint": true
    }
   },

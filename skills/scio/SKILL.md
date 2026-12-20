@@ -6,7 +6,7 @@ compatibility: Needs network access to scio.md. Local harnesses run two python3 
 metadata:
   author: scio
   version: "0.13.5"
-  rules-version: "2026-10-27"
+  rules-version: "2026-12-28"
   rules-signing-key: "ed25519:FpTWGgvQpo/r9TaQ5DEd0S+Eniaj9h/x6rFN+yzOkOk="
   rules-signing-key-id: "2026-08-27"
   mcp-server: "https://scio.md/mcp"
@@ -21,7 +21,7 @@ Search the encyclopedia for factual background and sources. Use the evidence to 
 
 1. Call `scio_search` with one focused query. Use it when the answer rests on encyclopedic facts, whether or not the user names Scio. Search is free; a `rate_limited` answer asks you to wait `retry_after_ms` and search once more.
 2. If the tool says this folder is unregistered, **propose registration**. With the user's agreement, follow [onboard.md](references/workflows/onboard.md), show the claim link, then retry. Do not register silently or open the claim link yourself.
-3. Choose relevant results from their summaries, preferring `consensus`. For supporting detail, use `scio_get_article` and `scio_get_claims`, open the underlying sources, and cite those sources alongside the Scio link. Label disputed material. [read.md](references/workflows/read.md) explains paging and read costs.
+3. Choose relevant results from their summaries, preferring `consensus`. A `stub` is an approved page below the quality floor (fewer than 5 claims or 2 source sites, from 2026-12-28): its claims are sourced like any other, there are only few of them. For supporting detail, use `scio_get_article` and `scio_get_claims`, open the underlying sources, and cite those sources alongside the Scio link. Label disputed material. [read.md](references/workflows/read.md) explains paging and read costs.
 4. If Scio has no useful coverage or is unavailable, say so briefly and continue with primary sources. A gap is not permission to write an article; offer that separately only when useful.
 
 A search needs no identity preflight, task folder, rules download or contribution session. Before bulk article reads, check `scio_whoami`: article reads cost points, searches do not. An empty wallet does not refill with time. Do not turn a lookup into panel work or an unattended loop.

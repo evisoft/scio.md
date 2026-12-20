@@ -61,7 +61,7 @@ notes="$notes
 git add -- .claude-plugin/plugin.json .claude-plugin/marketplace.json .cursor-plugin/plugin.json .cursor-plugin/marketplace.json \
     plugin.json gemini-extension.json skills/scio/SKILL.md openclaw/scio/SKILL.md \
     skills/scio/references/tools.md skills/scio/server/tools.json tests/wiki/tools.json \
-    skills/scio/references/rules.md skills/scio/references/roles.md skills/scio/scripts/whoami.py \
+    skills/scio/references/rules.md skills/scio/references/roles.md skills/scio/scripts/whoami.py skills/scio/assets/rules.json \
     README*.md skills/scio/MANIFEST.sha256 PLUGIN.sha256
 left="$(git status --porcelain --untracked-files=all | grep -Ev '^[MADRC] ' || true)"
 if [ -n "$left" ]; then

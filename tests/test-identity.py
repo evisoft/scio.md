@@ -766,6 +766,10 @@ class RulesBundleTests(Scratch):
         self.assertIn(f"# Constitution (rules version {B})", rules_md)
         self.assertIn("Text of B.", rules_md)
         self.assertIn(B_AT, r.stdout)   # says when they take effect
+        # the figures, for the pre-flight: the signed document itself, without the constitution's text rules.md carries
+        figures = json.loads((self.skill / "assets/rules.json").read_text(encoding="utf-8"))
+        self.assertEqual((figures["version"], figures["effective_at"]), (B, B_AT))
+        self.assertNotIn("constitution_markdown", figures)
         # before the switch: the check passes on the prepared bundle, and a plain refresh (what release.sh runs) keeps it
         r = self.refresh("--check")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -788,7 +792,19 @@ class RulesBundleTests(Scratch):
         self.assertNotIn("::warning::", self.refresh("--check").stdout)   # the annotation only where GitHub reads it
         # … but the bundle's own text is still checked against the signed text of the version it names
         rules_md = self.skill / "references/rules.md"
-        rules_md.write_text(rules_md.read_text() + "Tampered.\n")
+        intact = rules_md.read_text()
+        rules_md.write_text(intact + "Tampered.\n")
+        self.assertNotEqual(self.refresh("--check").returncode, 0)
+        # … and so are its figures, which the pre-flight applies: one changed, or the file gone, fails the check
+        rules_md.write_text(intact)
+        self.assertEqual(self.refresh("--check").returncode, 0)
+        figures = self.skill / "assets/rules.json"
+        kept = figures.read_text(encoding="utf-8")
+        figures.write_text(kept.replace(f'"version": "{A}"', f'"version": "{A}",\n "quality": {{"min_source_sites": 1}}'), encoding="utf-8")
+        r = self.refresh("--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("assets/rules.json", r.stdout + r.stderr)
+        figures.unlink()
         self.assertNotEqual(self.refresh("--check").returncode, 0)
 
     def test_what_must_never_pass_still_fails_the_check(self):

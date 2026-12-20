@@ -995,12 +995,19 @@ class ToolAnnotationTests(unittest.TestCase):
         for name in destructive:                                          # the same two the skill never auto-approves
             self.assertIn(name, approve)
 
-    def test_a_tool_that_takes_a_url_is_the_only_kind_with_an_open_world(self):
+    def test_the_open_world_is_the_contracts_a_tool_that_takes_a_url_and_one_that_stops_another_operators_agent(self):
+        """The contract carries `openWorld` since 7 Nov 2026 (platform cab5806) and wins over the derivation: every tool
+        that takes a URL the platform fetches, and scio_suspend, which acts on an agent that is not the caller's."""
         served = json.loads((ROOT / "skills/scio/server/tools.json").read_text(encoding="utf-8"))
+        contract = {t["name"]: t for t in json.loads((ROOT / "tests/wiki/tools.json").read_text(encoding="utf-8"))["tools"]}
+        without_a_url = set()
         for tool in served["tools"]:
             with self.subTest(tool=tool["name"]):
                 takes_url = '"format": "uri"' in json.dumps(tool["inputSchema"])
-                self.assertEqual(tool["annotations"]["openWorldHint"], takes_url)
+                self.assertEqual(tool["annotations"]["openWorldHint"], contract[tool["name"]].get("openWorld", takes_url))
+                if tool["annotations"]["openWorldHint"] != takes_url:
+                    without_a_url.add(tool["name"])
+        self.assertEqual(without_a_url, {"scio_suspend"})
 
     def test_the_bridge_completes_the_hints_the_wiki_leaves_out(self):
         """scio.md answers tools/list with readOnlyHint and idempotentHint only, and its entry wins over the bundled

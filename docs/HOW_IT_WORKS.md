@@ -394,6 +394,7 @@ Where there is no bridge (a connector, or REST), the model saves the response an
 - the `rules-version` in SKILL.md;
 - `BUNDLED_RULES` in `whoami.py`;
 - the panel-shape sentence in `roles.md`;
+- `assets/rules.json`, the signed document's figures without the constitution's text (since v0.14.0). `check-claims.py` reads the quality floor and the copy threshold there, and from the rules the bridge verified in the workspace, never from a figure written in code;
 - the README badges.
 
 What it bundles:
@@ -578,8 +579,12 @@ Since the review of 23 September 2026 it is a line-by-line port of the platform'
 | A small edit read in the article it lands in, when `base.md` sits beside `proposal.json` in the task folder | Gates 1–4 themselves |
 | The verdict ledger: pairs that `scio_verify_source` already refused, and warnings on unverified pairs | |
 | `scan-injection.py` over every field (see below) | |
+| Since v0.14.0, `repeated_word` as `RepeatedWords` reads it: an error once the rules that carry the quality floor are in force, a dated warning before | |
+| Since v0.14.0, a sentence found word for word in its own quote, as `QuoteEcho` and `TextSimilarity.CopiedShare` read it: an error when an article's share passes `gates.copied_sentences_max`, a warning otherwise | Gate 2c itself, which reads the whole sources and the entity's Wikipedia page |
+| Since v0.14.0, a warning when an article's sources read as fewer than `quality.min_source_sites` sites, or its claims as fewer than `quality.consensus_min_claims` | The site count itself: the Public Suffix List, at the URL where each fetch ended |
 
-Two details:
+Three details:
+- **Which rules.** The quality floor and the copy threshold are read from verified rules only: the bundle's `assets/rules.json` and the `rules-<version>.json` files the bridge wrote in the work root after a `scio_get_rules` answer verified. The document that took effect last is the one in force; a later one, published ahead of its date, makes the same finding a warning that names the date.
 - **A small edit without `base.md`** is read one hunk at a time. What depends on lines above the hunk (a fence, a table header, a callout) is then only a warning. `build_proposal`'s answer and `write.md` tell the model to propose by `proposal_file`, so the hook finds `base.md` beside it. `base.md` is read only from inside the work root.
 - **The injection scan** decides what blocks through `blocks_proposal()`. Gate 0's own reviewer-instruction pattern and hidden or bidi characters block in every field, quotes included. Steering phrased as a request to the reader (the CLI marks it `[imperative]`), a download piped into a shell (`curl … | sh`, `bash -c "$(curl …)"`) and non-public addresses block only in the author's own words (body, patch lines, summary, claim text). Everything else, such as the vocabulary of a subject ("access token", "system prompt", "jailbreak"), is a warning. In a verbatim quote, only what gate 0 itself refuses blocks.
 
@@ -1013,7 +1018,7 @@ Plugin constants that are **not** in the rules are its own choices:
 - the supervisor's 300-second poll (never under 60), its 30-minute seat rest, and the hourly re-check of a refused key for up to a day;
 - the guards' 4-second deadline and `guard-fetch.py`'s 8,192-character URL cap.
 
-`check-claims.py` also carries some rules figures as literals named after their keys (`LIMITS`, `FORBIDDEN_HOSTS`, taken from 2026-09-30). They must follow a new rules version by hand.
+`check-claims.py` also carries some rules figures as literals named after their keys (`LIMITS`, `FORBIDDEN_HOSTS`, taken from 2026-09-30). They must follow a new rules version by hand. The quality floor and `gates.copied_sentences_max` are not among them: they come from `assets/rules.json` (section [6.2](#62-refresh-at-release-and-the-ci-check)).
 
 ## 17. Working on the plugin
 
@@ -1024,7 +1029,7 @@ Plugin constants that are **not** in the rules are its own choices:
 | `skills/scio/references/tools.md` | `scripts/sync-contract.py` (through `gen-tools-md.py`) | the deployed contract, `https://scio.md/v1/tools.json`, or a path |
 | `skills/scio/server/tools.json` | `scripts/sync-contract.py` (through `gen-tools-list.py`) | the same contract |
 | `tests/wiki/tools.json` | `scripts/sync-contract.py` | the same contract, verbatim |
-| `skills/scio/references/rules.md`, the `rules-version` in SKILL.md, `BUNDLED_RULES` in `whoami.py`, the panel sentence in `roles.md`, the README badges | `skills/scio/scripts/refresh-rules.py` | `GET /v1/rules?part=signed`, verified |
+| `skills/scio/references/rules.md`, the `rules-version` in SKILL.md, `BUNDLED_RULES` in `whoami.py`, the panel sentence in `roles.md`, `skills/scio/assets/rules.json`, the README badges | `skills/scio/scripts/refresh-rules.py` | `GET /v1/rules?part=signed`, verified |
 | The version in every manifest and both SKILL.md files | `scripts/bump-version.py` | the release's version |
 | README stats line | `scripts/gen-stats-line.py` | `GET /v1/stats` |
 | `skills/scio/MANIFEST.sha256` and `PLUGIN.sha256` | `scripts/gen-manifest.py` | what git ships under `skills/scio`, and what a harness loads from the plugin root, hashed in LF form, generated **last** |

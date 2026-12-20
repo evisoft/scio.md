@@ -3,7 +3,8 @@
   refresh-rules.py                  verify (verify-rules.py, the key pinned in SKILL.md) and write the rules the bundle
                                     should carry — see below — into references/rules.md (from `constitution_markdown`), the
                                     version in SKILL.md (metadata.rules-version) and whoami.py (BUNDLED_RULES), the panel
-                                    sentence of references/roles.md and, in a repository checkout, the rules badge of every README
+                                    sentence of references/roles.md, the figures in assets/rules.json (the signed document without that
+                                    text, read by check-claims.py) and, in a repository checkout, the rules badge of every README
   refresh-rules.py --version <v>    carry version <v>, published but not yet in force (GET /v1/rules?version=<v>): a
                                     release prepared during the version's notice period
   refresh-rules.py --check          verify and compare the bundle without writing: exit 1 when it cannot be trusted
@@ -210,8 +211,12 @@ nw = re.sub(r'^BUNDLED_RULES = "[^"]+"', f'BUNDLED_RULES = "{version}"', w, coun
 badge = "rules-" + version.replace("-", "--") + "%20"   # shields.io spells a hyphen twice
 readmes = [(p, re.sub(r"rules-\d{4}--\d{2}--\d{2}%20", badge, p.read_text(encoding="utf-8")))
            for p in sorted(Path(SKILL).parent.parent.glob("README*.md"))]   # none in a skill-only install
-updates = [(path, text) for path, text in ((rules_path, new), (skill_path, new_skill), (rp, nro), (wp, nw), *readmes)
-           if path.read_text(encoding="utf-8") != text]
+# The figures, for the scripts that apply them offline (check-claims.py reads the quality floor and the copy threshold
+# here): the verified signed document itself, without the constitution's text that references/rules.md already carries.
+numbers_path = Path(SKILL) / "assets/rules.json"
+numbers = json.dumps({k: v for k, v in rules.items() if k != "constitution_markdown"}, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
+updates = [(path, text) for path, text in ((rules_path, new), (skill_path, new_skill), (rp, nro), (wp, nw), (numbers_path, numbers), *readmes)
+           if not path.exists() or path.read_text(encoding="utf-8") != text]
 changed = [os.path.relpath(path, SKILL) for path, _ in updates]
 if check_only:
     if changed:
